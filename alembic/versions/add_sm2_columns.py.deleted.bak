@@ -1,0 +1,28 @@
+"""add SM-2 spaced repetition columns to flashcards
+
+Revision ID: add_sm2_columns
+Revises:
+Create Date: 2025-01-01 00:00:00
+"""
+from alembic import op
+import sqlalchemy as sa
+
+revision = "add_sm2_columns"
+down_revision = None   # set to your current head revision if you have one
+branch_labels = None
+depends_on    = None
+
+
+def upgrade() -> None:
+    with op.batch_alter_table("flashcards") as batch_op:
+        batch_op.add_column(sa.Column("ease_factor",   sa.Float(),                    nullable=True, server_default="2.5"))
+        batch_op.add_column(sa.Column("interval",      sa.Integer(),                  nullable=True, server_default="0"))
+        batch_op.add_column(sa.Column("repetitions",   sa.Integer(),                  nullable=True, server_default="0"))
+        batch_op.add_column(sa.Column("due_date",      sa.DateTime(timezone=True),    nullable=True))
+        batch_op.add_column(sa.Column("last_reviewed", sa.DateTime(timezone=True),    nullable=True))
+
+
+def downgrade() -> None:
+    with op.batch_alter_table("flashcards") as batch_op:
+        for col in ("ease_factor", "interval", "repetitions", "due_date", "last_reviewed"):
+            batch_op.drop_column(col)

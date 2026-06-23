@@ -1,0 +1,17 @@
+
+        DOCTORSPACE - APPOINTMENT RECEIPT
+        
+        Appointment ID: ac272069-a946-4f39-972f-6aa675e11c25
+        Date: Saturday, August 16, 2025
+        Time: 4:00 PM
+        Doctor: Dr. Lisa Davis
+        Type: General Consultation
+        Status: cancelled
+        
+        Notes: No additional notes
+        
+        Generated on: 04/08/2025, 11:54:02  
+
+
+       <div data-us-project="C4chmwyv6YzmjXQsBOx5" style="width:1440px; height: 900px"></div><script type="text/javascript">!function(){if(!window.UnicornStudio){window.UnicornStudio={isInitialized:!1};var i=document.createElement("script");i.src="https://cdn.jsdelivr.net/gh/hiunicornstudio/unicornstudio.js@v1.4.29/dist/unicornStudio.umd.js",i.onload=function(){window.UnicornStudio.isInitialized||(UnicornStudio.init(),window.UnicornStudio.isInitialized=!0)},(document.head || document.body).appendChild(i)}}();</script>  this is a unicorn studio project place it in the unicorn studio div i told u earliaer ensure that it is 100% width and heigth
+      

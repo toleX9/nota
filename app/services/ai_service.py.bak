@@ -1,0 +1,129 @@
+"""
+app/services/ai_service.py
+
+AI provider for flashcard generation using Google Gemini.
+Uses gemini-1.5-flash by default for speed and efficiency.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from typing import Any
+
+import google.generativeai as genai
+from google.api_core import exceptions
+
+logger = logging.getLogger(__name__)
+
+# Prompt used for generating flashcards
+FLASHCARD_PROMPT = """You are an expert study assistant. Based on the following text, generate {count} high-quality flashcards.
+
+Rules:
+- Each question should test a distinct key concept
+- Questions should be clear and concise (1-2 sentences max)
+- Answers should be accurate and complete but concise (1-4 sentences)
+- Focus on facts, definitions, processes, and relationships
+- Avoid trivial or overly obvious questions
+- Do NOT duplicate questions
+
+Return ONLY a valid JSON array of objects.
+Each object must have exactly these keys: "question", "answer", "difficulty".
+
+Text to analyse:
+---
+{text}
+---"""
+
+def _parse_json_cards(raw: str) -> list[dict]:
+    """Parse Gemini output into a list of flashcard dicts, tolerating markdown fences."""
+    # Strip markdown code fences if present
+    raw = re.sub(r"```(?:json)?", "", raw).strip()
+    
+    # Find the first JSON array
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
+    if not match:
+        logger.error("No JSON array found in Gemini response: %s", raw)
+        raise ValueError("No JSON array found in LLM response")
+        
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError as e:
+        logger.error("Failed to decode JSON from Gemini: %s", match.group(0))
+        raise ValueError(f"Invalid JSON response: {str(e)}")
+
+    if not isinstance(data, list):
+        raise ValueError("LLM response is not a JSON array")
+
+    validated = []
+    for item in data:
+        if isinstance(item, dict) and "question" in item and "answer" in item:
+            validated.append({
+                "question": str(item["question"]).strip(),
+                "answer": str(item["answer"]).strip(),
+                "difficulty": str(item.get("difficulty", "medium")).lower(),
+            })
+    
+    return validated
+
+def generate_flashcards(text: str, count: int = 10, retries: int = 3) -> list[dict]:
+    """
+    Generate flashcards using Google Gemini API.
+    Implements retry handling for rate limits and transient errors.
+    """
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        logger.error("GEMINI_API_KEY is not set in environment")
+        raise RuntimeError("AI service unavailable: Missing API Key")
+
+    model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+    genai.configure(api_key=api_key)
+    
+    # Configure the model for JSON output if supported by the SDK version
+    generation_config = {
+        "temperature": 0.4,
+        "top_p": 0.95,
+        "top_k": 40,
+        "max_output_tokens": 8192,
+        "response_mime_type": "application/json",
+    }
+    
+    model = genai.GenerativeModel(
+        model_name=model_name,
+        generation_config=generation_config
+    )
+
+    prompt = FLASHCARD_PROMPT.format(text=text, count=count)
+
+    for attempt in range(retries):
+        try:
+            logger.info("Generating flashcards with Gemini (attempt %d/%d)", attempt + 1, retries)
+            response = model.generate_content(prompt)
+            
+            if not response or not response.text:
+                raise ValueError("Empty response from Gemini")
+                
+            return _parse_json_cards(response.text)
+            
+        except exceptions.ResourceExhausted:
+            wait = (attempt + 1) * 5
+            logger.warning("Gemini rate limit exceeded. Waiting %d seconds...", wait)
+            if attempt < retries - 1:
+                time.sleep(wait)
+            else:
+                raise RuntimeError("Gemini API rate limit exceeded. Please try again later.")
+                
+        except exceptions.InvalidArgument as e:
+            logger.error("Invalid argument to Gemini API: %s", str(e))
+            raise RuntimeError(f"AI Generation Error: {str(e)}")
+            
+        except Exception as e:
+            logger.exception("Unexpected error during Gemini generation")
+            if attempt < retries - 1:
+                time.sleep(2)
+            else:
+                raise RuntimeError(f"Failed to generate flashcards: {str(e)}")
+
+    return []

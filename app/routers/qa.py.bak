@@ -1,0 +1,503 @@
+from __future__ import annotations
+from pydantic import BaseModel
+
+import json
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.models.user import User
+from app.models.document import Document
+from app.models.qa_models import StudySession, StudyMessage
+from app.schemas.qa_schemas import (
+    AskRequest, AskResponse, SourceChunk,
+    SessionSummary, SessionDetail, MessageOut,
+)
+from app.services.qa_service import ask_question, extract_document_text
+
+router = APIRouter()
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _require_document(document_id: str, user_id: str, db: Session) -> Document:
+    doc = db.execute(select(Document).where(Document.id == document_id)).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if doc.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    return doc
+
+
+def _require_session(session_id: str, user_id: str, db: Session) -> StudySession:
+    sess = db.execute(
+        select(StudySession).where(
+            StudySession.id == session_id,
+            StudySession.user_id == user_id,
+        )
+    ).scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return sess
+
+
+# ── /ask ─────────────────────────────────────────────────────────────────────
+
+@router.post("/ask", response_model=AskResponse)
+async def ask(
+    body: AskRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Ask a question. Returns answer + source chunks used by Gemini."""
+    doc = _require_document(body.document_id, current_user.id, db)
+
+    if body.session_id:
+        session = _require_session(body.session_id, current_user.id, db)
+    else:
+        auto_title = (body.question[:57] + "…") if len(body.question) > 60 else body.question
+        session = StudySession(user_id=current_user.id, document_id=body.document_id, title=auto_title)
+        db.add(session); db.commit(); db.refresh(session)
+
+    user_msg = StudyMessage(session_id=session.id, role="user", content=body.question)
+    db.add(user_msg); db.commit()
+
+    doc_text = extract_document_text(doc)
+    if not doc_text:
+        raise HTTPException(status_code=422, detail="No readable text found in this document.")
+
+    prior = db.execute(
+        select(StudyMessage)
+        .where(StudyMessage.session_id == session.id, StudyMessage.id != user_msg.id)
+        .order_by(StudyMessage.created_at)
+    ).scalars().all()
+    history = [{"role": m.role, "content": m.content} for m in prior]
+
+    try:
+        answer, raw_sources = await ask_question(
+            question=body.question,
+            document_text=doc_text,
+            document_id=body.document_id,
+            history=history,
+            document_title=doc.title,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI service error: {exc}")
+
+    ai_msg = StudyMessage(session_id=session.id, role="assistant", content=answer)
+    db.add(ai_msg); db.commit(); db.refresh(ai_msg)
+
+    sources = [SourceChunk(**s) for s in raw_sources]
+    return AskResponse(session_id=session.id, answer=answer, message_id=ai_msg.id, sources=sources)
+
+
+# ── /stream ───────────────────────────────────────────────────────────────────
+
+@router.post("/stream")
+async def stream_ask(
+    body: AskRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Streaming Q&A via SSE.
+    First event:  data: {"sources": [...]}
+    Then:         data: {"token": "..."}
+    Final:        data: {"done": true, "session_id": "...", "message_id": "..."}
+    """
+    from app.services.qa_service import stream_question
+
+    doc = _require_document(body.document_id, current_user.id, db)
+
+    if body.session_id:
+        session = _require_session(body.session_id, current_user.id, db)
+    else:
+        auto_title = (body.question[:57] + "…") if len(body.question) > 60 else body.question
+        session = StudySession(user_id=current_user.id, document_id=body.document_id, title=auto_title)
+        db.add(session); db.commit(); db.refresh(session)
+
+    user_msg = StudyMessage(session_id=session.id, role="user", content=body.question)
+    db.add(user_msg); db.commit()
+
+    prior = db.execute(
+        select(StudyMessage)
+        .where(StudyMessage.session_id == session.id, StudyMessage.id != user_msg.id)
+        .order_by(StudyMessage.created_at)
+    ).scalars().all()
+    history  = [{"role": m.role, "content": m.content} for m in prior]
+    doc_text = extract_document_text(doc)
+    if not doc_text:
+        raise HTTPException(status_code=422, detail="No readable text found.")
+
+    sid = session.id
+
+    async def event_gen():
+        full    = []
+        sources = []
+        try:
+            async for token in stream_question(
+                question=body.question,
+                document_text=doc_text,
+                document_id=body.document_id,
+                history=history,
+                document_title=doc.title,
+                user_id=current_user.id,
+            ):
+                if token.startswith("__SOURCES__"):
+                    # First yield: sources metadata
+                    sources = json.loads(token[len("__SOURCES__"):])
+                    yield f"data: {json.dumps({'sources': sources})}\n\n"
+                else:
+                    full.append(token)
+                    yield f"data: {json.dumps({'token': token})}\n\n"
+
+            complete = "".join(full)
+            ai_msg   = StudyMessage(session_id=sid, role="assistant", content=complete)
+            db.add(ai_msg); db.commit()
+            yield f"data: {json.dumps({'done': True, 'session_id': sid, 'message_id': ai_msg.id})}\n\n"
+
+        except Exception as exc:
+            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── /sessions ─────────────────────────────────────────────────────────────────
+
+@router.get("/sessions", response_model=list[SessionSummary])
+def list_sessions(
+    document_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    q = select(StudySession).where(StudySession.user_id == current_user.id)
+    if document_id:
+        q = q.where(StudySession.document_id == document_id)
+    sessions = db.execute(q.order_by(StudySession.updated_at.desc())).scalars().all()
+    return [
+        SessionSummary(
+            id=s.id, document_id=s.document_id, title=s.title,
+            created_at=s.created_at, message_count=len(s.messages),
+        )
+        for s in sessions
+    ]
+
+
+@router.get("/sessions/{session_id}", response_model=SessionDetail)
+def get_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    session = _require_session(session_id, current_user.id, db)
+    return SessionDetail(
+        id=session.id, document_id=session.document_id,
+        title=session.title, created_at=session.created_at,
+        messages=[
+            MessageOut(id=m.id, role=m.role, content=m.content, created_at=m.created_at)
+            for m in session.messages
+        ],
+    )
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+def delete_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    session = _require_session(session_id, current_user.id, db)
+    db.delete(session); db.commit()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase 3 endpoints — vector search, cross-doc Q&A, exam predictor
+# ══════════════════════════════════════════════════════════════════════════════
+from fastapi.responses import StreamingResponse as _SR
+import json as _json
+
+
+# ── schema additions ──────────────────────────────────────────────────────────
+class CrossAskRequest(BaseModel):
+    """Ask a question across multiple documents."""
+    document_ids: list[str]    # list of document UUIDs to search
+    question: str
+    session_id: Optional[str] = None
+
+
+class IndexRequest(BaseModel):
+    document_id: str
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+def _load_docs(document_ids: list[str], user_id: str, db: Session):
+    """Fetch + validate multiple documents belong to user."""
+    docs = []
+    for did in document_ids:
+        doc = _require_document(did, user_id, db)
+        docs.append(doc)
+    return docs
+
+
+# ── vector index: embed a document ────────────────────────────────────────────
+@router.post("/index/{document_id}", status_code=202)
+async def index_document(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Embed a document's chunks into ChromaDB.
+    Called automatically after upload; can be called manually to re-index.
+    Returns immediately — embedding happens in the background.
+    """
+    from app.services.vector_service import index_document as _index
+    from app.services.qa_service import extract_document_text
+
+    doc      = _require_document(document_id, current_user.id, db)
+    doc_text = extract_document_text(doc)
+    if not doc_text:
+        raise HTTPException(status_code=422, detail="No text to index in this document.")
+
+    import asyncio
+    asyncio.create_task(
+        asyncio.to_thread(
+            _index,
+            document_id=doc.id,
+            user_id=current_user.id,
+            document_text=doc_text,
+            document_title=doc.title,
+        )
+    )
+    return {"status": "indexing", "document_id": document_id}
+
+
+@router.get("/index-status/{document_id}")
+def index_status(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Check whether a document has been vector-indexed."""
+    _require_document(document_id, current_user.id, db)
+    from app.services.vector_service import is_document_indexed
+    indexed = is_document_indexed(document_id)
+    return {"document_id": document_id, "indexed": indexed}
+
+
+# ── cross-document Q&A ────────────────────────────────────────────────────────
+@router.post("/cross-ask")
+async def cross_ask(
+    body: CrossAskRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Ask a question across multiple documents.
+    Retrieves the most relevant chunks from each document
+    and synthesises a unified answer with source citations.
+
+    Example:
+      { "document_ids": ["id1","id2"], "question": "Compare their approaches to X" }
+    """
+    from app.services.qa_service import (
+        ask_cross_document, extract_document_text
+    )
+
+    if not body.document_ids:
+        raise HTTPException(status_code=422, detail="Provide at least one document_id.")
+    if len(body.document_ids) > 10:
+        raise HTTPException(status_code=422, detail="Maximum 10 documents per cross-ask.")
+
+    docs = _load_docs(body.document_ids, current_user.id, db)
+
+    doc_texts  = {d.id: extract_document_text(d) for d in docs}
+    doc_titles = {d.id: d.title for d in docs}
+
+    # Validate at least one doc has text
+    if not any(doc_texts.values()):
+        raise HTTPException(status_code=422, detail="None of the selected documents have readable text.")
+
+    # Create or continue a session (cross-doc sessions use document_id of first doc)
+    if body.session_id:
+        session = _require_session(body.session_id, current_user.id, db)
+    else:
+        titles_str  = " + ".join(d.title[:20] for d in docs[:3])
+        auto_title  = f"[Multi-doc] {body.question[:40]}…" if len(body.question) > 40 else f"[Multi-doc] {body.question}"
+        session = StudySession(
+            user_id=current_user.id,
+            document_id=docs[0].id,   # anchor to first document
+            title=auto_title,
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+
+    # Persist user message
+    user_msg = StudyMessage(session_id=session.id, role="user", content=body.question)
+    db.add(user_msg)
+    db.commit()
+
+    # Load history
+    prior = db.execute(
+        select(StudyMessage)
+        .where(StudyMessage.session_id == session.id, StudyMessage.id != user_msg.id)
+        .order_by(StudyMessage.created_at)
+    ).scalars().all()
+
+    try:
+        answer = await ask_cross_document(
+            question=body.question,
+            document_ids=body.document_ids,
+            document_texts=doc_texts,
+            document_titles=doc_titles,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI service error: {exc}")
+
+    ai_msg = StudyMessage(session_id=session.id, role="assistant", content=answer)
+    db.add(ai_msg)
+    db.commit()
+    db.refresh(ai_msg)
+
+    return {
+        "session_id":       session.id,
+        "answer":           answer,
+        "message_id":       ai_msg.id,
+        "documents_searched": [{"id": d.id, "title": d.title} for d in docs],
+    }
+
+
+# ── exam predictor ────────────────────────────────────────────────────────────
+@router.post("/predict-exam/{document_id}")
+async def predict_exam(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Analyse a document and return:
+      - Key topics likely to be examined
+      - Predicted exam questions (8-12)
+      - High-priority study areas
+      - Specific study tips
+
+    This does NOT count against Q&A sessions — it's a one-shot analysis.
+    """
+    from app.services.qa_service import predict_exam_topics, extract_document_text
+
+    doc      = _require_document(document_id, current_user.id, db)
+    doc_text = extract_document_text(doc)
+
+    if not doc_text:
+        raise HTTPException(status_code=422, detail="No readable text found in this document.")
+
+    try:
+        result = await predict_exam_topics(
+            document_text=doc_text,
+            document_title=doc.title,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI service error: {exc}")
+
+    return {
+        "document_id":          document_id,
+        "document_title":       doc.title,
+        "topics":               result["topics"],
+        "predicted_questions":  result["predicted_questions"],
+        "high_priority_areas":  result["high_priority_areas"],
+        "study_tips":           result["study_tips"],
+        "raw_analysis":         result["raw"],
+    }
+
+
+# ── streaming endpoint (updated to pass document_id for vector retrieval) ─────
+@router.post("/stream")
+async def stream_ask(
+    body: AskRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Streaming Q&A with vector retrieval. Returns SSE text/event-stream."""
+    from app.services.qa_service import stream_question, extract_document_text
+
+    doc = _require_document(body.document_id, current_user.id, db)
+
+    if body.session_id:
+        session = _require_session(body.session_id, current_user.id, db)
+    else:
+        auto_title = (body.question[:57] + "…") if len(body.question) > 60 else body.question
+        session = StudySession(
+            user_id=current_user.id,
+            document_id=body.document_id,
+            title=auto_title,
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+
+    user_msg = StudyMessage(session_id=session.id, role="user", content=body.question)
+    db.add(user_msg)
+    db.commit()
+
+    prior = db.execute(
+        select(StudyMessage)
+        .where(StudyMessage.session_id == session.id, StudyMessage.id != user_msg.id)
+        .order_by(StudyMessage.created_at)
+    ).scalars().all()
+    history  = [{"role": m.role, "content": m.content} for m in prior]
+    doc_text = extract_document_text(doc)
+    if not doc_text:
+        raise HTTPException(status_code=422, detail="No readable text found.")
+
+    session_id_val = session.id
+
+    async def event_gen():
+        full = []
+        try:
+            yield f"data: {_json.dumps({'session_id': session_id_val})}\n\n"
+            async for token in stream_question(
+                question=body.question,
+                document_text=doc_text,
+                document_id=body.document_id,
+                history=history,
+                document_title=doc.title,
+                user_id=current_user.id,
+            ):
+                full.append(token)
+                yield f"data: {_json.dumps({'token': token})}\n\n"
+
+            complete = "".join(full)
+            ai_msg   = StudyMessage(session_id=session_id_val, role="assistant", content=complete)
+            db.add(ai_msg)
+            db.commit()
+            yield f"data: {_json.dumps({'done': True, 'message_id': ai_msg.id})}\n\n"
+        except Exception as exc:
+            yield f"data: {_json.dumps({'error': str(exc)})}\n\n"
+
+    return _SR(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+

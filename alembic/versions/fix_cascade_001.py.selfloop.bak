@@ -1,0 +1,53 @@
+"""fix document cascade delete
+
+Revision ID: fix_cascade_001
+Revises: fix_cascade_001
+Create Date: 2025-01-01 00:00:00.000000
+"""
+from alembic import op
+import sqlalchemy as sa
+
+revision = "fix_cascade_001"
+down_revision = "fix_cascade_001"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    # Enable FK enforcement for this connection (SQLite requires this)
+    op.execute("PRAGMA foreign_keys=OFF")
+
+    # ── Recreate study_messages with CASCADE on session_id ──────────────────
+    op.execute("""
+        CREATE TABLE study_messages_new (
+            id          TEXT NOT NULL PRIMARY KEY,
+            session_id  TEXT NOT NULL REFERENCES study_sessions(id) ON DELETE CASCADE,
+            role        TEXT NOT NULL,
+            content     TEXT NOT NULL,
+            created_at  DATETIME DEFAULT (CURRENT_TIMESTAMP)
+        )
+    """)
+    op.execute("INSERT INTO study_messages_new SELECT * FROM study_messages")
+    op.execute("DROP TABLE study_messages")
+    op.execute("ALTER TABLE study_messages_new RENAME TO study_messages")
+
+    # ── Recreate study_sessions with CASCADE on document_id + user_id ───────
+    op.execute("""
+        CREATE TABLE study_sessions_new (
+            id          TEXT NOT NULL PRIMARY KEY,
+            user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            title       TEXT NOT NULL DEFAULT \'Untitled Session\',
+            created_at  DATETIME DEFAULT (CURRENT_TIMESTAMP),
+            updated_at  DATETIME DEFAULT (CURRENT_TIMESTAMP)
+        )
+    """)
+    op.execute("INSERT INTO study_sessions_new SELECT * FROM study_sessions")
+    op.execute("DROP TABLE study_sessions")
+    op.execute("ALTER TABLE study_sessions_new RENAME TO study_sessions")
+
+    op.execute("PRAGMA foreign_keys=ON")
+
+
+def downgrade() -> None:
+    pass  # not implemented — forward-only migration

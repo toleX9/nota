@@ -1,0 +1,251 @@
+"""
+app/api/flashcards.py
+
+Full flashcard CRUD + AI generation endpoint.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select, func
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.models.document import Document
+from app.models.flashcard import Flashcard
+from app.models.user import User
+from app.schemas.flashcard import FlashcardGenerateRequest, FlashcardOut, FlashcardUpdateRequest
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/flashcards", tags=["Flashcards"])
+from datetime import datetime, timezone
+from app.schemas.flashcard import FlashcardReviewRequest, FlashcardStats
+from app.services.sm2 import review as sm2_review
+
+
+
+# ── Helper ──────────────────────────────────────────────────────────────────
+
+def _resolve_file_path(file_url: str) -> str:
+    """
+    Convert a stored file_url back to an absolute filesystem path.
+    file_url format: http://localhost:8000/uploads/<user_id>/<uuid>_<filename>
+    """
+    upload_dir = os.path.join(os.getcwd(), os.getenv("UPLOAD_DIR", "uploads"))
+    # Extract the path after /uploads/
+    if "/uploads/" in file_url:
+        rel = file_url.split("/uploads/", 1)[1]
+        return os.path.join(upload_dir, rel)
+    # Fallback: treat file_url as a direct path
+    return file_url
+
+
+# ── GET /flashcards — list all for user ─────────────────────────────────────
+
+@router.get("", response_model=list[FlashcardOut])
+def list_flashcards(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Return all flashcards for the authenticated user."""
+    cards = (
+        db.execute(
+            select(Flashcard)
+            .where(Flashcard.user_id == user.id)
+            .order_by(Flashcard.created_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+    return [FlashcardOut.model_validate(c) for c in cards]
+
+
+# ── GET /flashcards/by-document/{document_id} ───────────────────────────────
+
+@router.get("/by-document/{document_id}", response_model=list[FlashcardOut])
+def list_flashcards_for_document(
+    document_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Return flashcards for a specific document (must belong to user)."""
+    cards = (
+        db.execute(
+            select(Flashcard)
+            .where(Flashcard.user_id == user.id, Flashcard.document_id == document_id)
+            .order_by(Flashcard.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [FlashcardOut.model_validate(c) for c in cards]
+
+
+# ── GET /flashcards/count ────────────────────────────────────────────────────
+
+@router.get("/count")
+def count_flashcards(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    count = db.execute(
+        select(func.count(Flashcard.id)).where(Flashcard.user_id == user.id)
+    ).scalar() or 0
+    return {"count": count}
+
+
+# ── POST /flashcards/generate/{document_id} ──────────────────────────────────
+
+@router.post(
+    "/generate/{document_id}",
+    response_model=list[FlashcardOut],
+    status_code=status.HTTP_201_CREATED,
+)
+def generate_flashcards(
+    document_id: str,
+    body: FlashcardGenerateRequest = FlashcardGenerateRequest(),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """
+    Generate AI flashcards from the text of a document.
+    Saves them to the database and returns the new cards.
+    """
+    # 1. Verify document ownership
+    doc = db.execute(
+        select(Document).where(Document.id == document_id)
+    ).scalar_one_or_none()
+
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if doc.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    # 2. Resolve local file path
+    file_path = _resolve_file_path(doc.file_url)
+    logger.info("generate_flashcards: resolving file at %s", file_path)
+
+    if not os.path.exists(file_path):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Document file not found on disk at: {file_path}. "
+                   "This document may have been uploaded before local storage was configured.",
+        )
+
+    # 3. Extract text
+    from app.services.document_parser import extract_text, chunk_text
+
+    text = extract_text(file_path)
+    if not text or not text.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Could not extract text from this document. "
+                   "Make sure it is a readable PDF, DOCX, or TXT file.",
+        )
+
+    # 4. Chunk text and pick first chunk for generation
+    chunks = chunk_text(text, max_chars=12_000)
+    selected_text = chunks[0]  # Use first chunk (most dense content)
+    logger.info(
+        "generate_flashcards: text=%d chars, chunks=%d, using chunk 0 (%d chars)",
+        len(text), len(chunks), len(selected_text),
+    )
+
+    # 5. Call AI provider
+    count = min(max(body.count or 10, 1), 25)  # Clamp between 1 and 25
+    try:
+        from app.services.ai_service import generate_flashcards as ai_generate
+        raw_cards = ai_generate(selected_text, count=count)
+    except RuntimeError as exc:
+        # Missing API key — give actionable error
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception as exc:
+        logger.exception("AI generation failed: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI generation failed: {str(exc)[:200]}",
+        )
+
+    if not raw_cards:
+        raise HTTPException(
+            status_code=502,
+            detail="AI returned no flashcards. Try again or use a different document.",
+        )
+
+    # 6. Persist to database
+    created: list[Flashcard] = []
+    for card_data in raw_cards:
+        card = Flashcard(
+            id=str(uuid4()),
+            user_id=user.id,
+            document_id=doc.id,
+            question=card_data["question"],
+            answer=card_data["answer"],
+            difficulty=card_data.get("difficulty", "medium"),
+            status="new",
+        )
+        db.add(card)
+        created.append(card)
+
+    db.commit()
+    for card in created:
+        db.refresh(card)
+
+    logger.info("generate_flashcards: saved %d cards for doc %s", len(created), document_id)
+    return [FlashcardOut.model_validate(c) for c in created]
+
+
+# ── PUT /flashcards/{id} ─────────────────────────────────────────────────────
+
+@router.put("/{flashcard_id}", response_model=FlashcardOut)
+def update_flashcard(
+    flashcard_id: str,
+    body: FlashcardUpdateRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Update a flashcard's status or difficulty."""
+    card = db.execute(
+        select(Flashcard).where(Flashcard.id == flashcard_id)
+    ).scalar_one_or_none()
+
+    if not card:
+        raise HTTPException(status_code=404, detail="Flashcard not found")
+    if card.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    if body.status is not None:
+        card.status = body.status
+    if body.difficulty is not None:
+        card.difficulty = body.difficulty
+
+    db.commit()
+    db.refresh(card)
+    return FlashcardOut.model_validate(card)
+
+
+# ── DELETE /flashcards/{id} ───────────────────────────────────────────────────
+
+@router.delete("/{flashcard_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_flashcard(
+    flashcard_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Delete a single flashcard."""
+    card = db.execute(
+        select(Flashcard).where(Flashcard.id == flashcard_id)
+    ).scalar_one_or_none()
+
+    if not card:
+        raise HTTPException(status_code=404, detail="Flashcard not found")
+    if card.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    db.delete(card)
+    db.commit()
