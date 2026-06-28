@@ -1,0 +1,62 @@
+.env
+.env.example
+
+
+# ─── Dependencies ──────────────────────────────────────────────
+node_modules/
+backend/venv/
+backend/.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# ─── Build / Output ───────────────────────────────────────────
+dist/
+build/
+.next/
+out/
+backend/dist/
+backend/build/
+
+# ─── Local Storage / Uploads ───────────────────────────────────
+# Ignore actual user uploads and the SQLite database
+backend/uploads/
+backend/*.db
+backend/*.db-journal
+backend/*.db-shm
+backend/*.db-wal
+
+# ─── OS / Editors ─────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+.npm
+.eslintcache
+
+# ─── Logs ─────────────────────────────────────────────────────
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ─── Testing ──────────────────────────────────────────────────
+coverage/
+.nyc_output
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+.vercel
+
+.env
+.env.local
+.env.*.local
