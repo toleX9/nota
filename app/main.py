@@ -43,6 +43,9 @@ def create_app() -> FastAPI:
 
     # ── CORS ──────────────────────────────────────────────────────────────────
     origins = [o.strip() for o in settings.FRONTEND_ORIGINS.split(",") if o.strip()]
+    # Always add FRONTEND_URL if set (production Vercel URL)
+    if settings.FRONTEND_URL and settings.FRONTEND_URL not in origins:
+        origins.append(settings.FRONTEND_URL)
     logger.info("CORS allow_origins parsed: %s", origins)
 
     allow_all = getattr(settings, "CORS_ALLOW_ALL", False)
@@ -73,7 +76,9 @@ def create_app() -> FastAPI:
             "Database: %s",
             engine.url.render_as_string(hide_password=True),
         )
-        # Schema is managed by Alembic — run `alembic upgrade head` before starting
+        import os as _os
+        if _os.environ.get("RAILWAY_ENVIRONMENT"):
+            logger.info("Running on Railway environment: %s", _os.environ.get("RAILWAY_ENVIRONMENT"))
 
     # ── Health ────────────────────────────────────────────────────────────────
     @app.get("/health", tags=["Meta"])
@@ -81,46 +86,53 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     # ── Routers ───────────────────────────────────────────────────────────────
-    # ✅ FIX: all routes were registered without the /api prefix, so every
-    # request to /api/... returned 404. Adding prefix="/api" here means:
-    from app.api.auth import router as auth_router
-    from app.api.documents import router as documents_router
-    from app.api.dashboard import router as dashboard_router
-    from app.api.flashcards import cards_router as flashcards_router, sets_router as flashcard_sets_router
-    from app.api.workspace import router as workspace_router
-    from app.routers import qa as qa_router
-    from app.routers.billing import router as billing_router
-    from app.api.cloudinary_routes import router as cloudinary_router
-
-    from fastapi.staticfiles import StaticFiles
-    import os
+    # Uses safe_include: one failing import never kills all other routes.
+    # Every failure is logged as ✗ so Railway logs show exactly what broke.
 
     API_PREFIX = "/api"
-    app.include_router(auth_router,              prefix=API_PREFIX)
-    app.include_router(documents_router,         prefix=API_PREFIX)
-    app.include_router(dashboard_router,         prefix=API_PREFIX)
-    app.include_router(flashcards_router,        prefix=API_PREFIX)
-    app.include_router(flashcard_sets_router,    prefix=API_PREFIX)
-    app.include_router(workspace_router,         prefix=API_PREFIX)
-    app.include_router(billing_router,           prefix=API_PREFIX)
-    app.include_router(qa_router.router,         prefix="/api/qa", tags=["Q&A"])
-    app.include_router(cloudinary_router,        prefix=API_PREFIX)
+
+    def safe_include(module_path: str, attr: str, prefix: str, tags: list | None = None):
+        """Import and register a router safely — log error but never crash startup."""
+        try:
+            mod = __import__(module_path, fromlist=[attr])
+            router_obj = getattr(mod, attr)
+            app.include_router(router_obj, prefix=prefix, tags=tags or [])
+            logger.info("✓ Registered: %s.%s  →  %s", module_path, attr, prefix)
+        except Exception as exc:
+            logger.error("✗ FAILED to register %s.%s: %s", module_path, attr, exc)
+
+    safe_include("app.api.auth",              "router",       API_PREFIX)
+    safe_include("app.api.documents",         "router",       API_PREFIX)
+    safe_include("app.api.dashboard",         "router",       API_PREFIX)
+    safe_include("app.api.flashcards",        "cards_router", API_PREFIX)
+    safe_include("app.api.flashcards",        "sets_router",  API_PREFIX)
+    safe_include("app.api.workspace",         "router",       API_PREFIX)
+    safe_include("app.routers.billing",       "router",       API_PREFIX)
+    safe_include("app.routers.qa",            "router",       "/api/qa",  ["Q&A"])
+    safe_include("app.api.cloudinary_routes", "router",       API_PREFIX)
 
     # Mount the uploads directory
+    from fastapi.staticfiles import StaticFiles
+    import os
     upload_dir = os.path.join(os.getcwd(), os.getenv("UPLOAD_DIR", "uploads"))
     os.makedirs(upload_dir, exist_ok=True)
     app.mount(f"/{os.getenv('UPLOAD_DIR', 'uploads')}", StaticFiles(directory=upload_dir), name="uploads")
-
-    # Log every registered route on startup (helpful for debugging)
-    @app.on_event("startup")
-    def log_routes() -> None:
-        logger.info("Registered routes:")
-        for route in app.routes:
-            methods = getattr(route, "methods", None)
-            if methods:
-                logger.info("  %s  %s", ",".join(sorted(methods)), route.path)
 
     return app
 
 
 app = create_app()
+
+
+# ── Route audit — runs AFTER all routers are registered ────────────────────
+# Defined outside create_app() so it fires after the app is fully built.
+
+@app.on_event("startup")
+async def log_all_routes() -> None:
+    api_routes = [
+        r for r in app.routes if getattr(r, "methods", None)
+    ]
+    logger.info("Total routes registered: %d", len(api_routes))
+    for route in api_routes:
+        methods = ",".join(sorted(route.methods))   # type: ignore[arg-type]
+        logger.info("  %-30s  %s", methods, route.path)

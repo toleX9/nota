@@ -22,8 +22,20 @@ import app.models.qa_models                  # noqa: F401  registers Q&A models
 
 config = context.config
 
-# Override sqlalchemy.url from env var
-config.set_main_option("sqlalchemy.url", os.environ["DATABASE_URL"])
+# ── Resolve DATABASE_URL with postgres:// → postgresql:// rewrite ──────────
+_db_url = os.environ.get("DATABASE_URL", "")
+if not _db_url:
+    # Fall back to the value in .env / alembic.ini
+    _db_url = config.get_main_option("sqlalchemy.url", "") or ""
+if _db_url.startswith("postgres://"):
+    _db_url = "postgresql://" + _db_url[len("postgres://"):]
+if _db_url:
+    config.set_main_option("sqlalchemy.url", _db_url)
+else:
+    raise RuntimeError(
+        "DATABASE_URL is not set. "
+        "Provide it via environment variable or alembic.ini."
+    )
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent  # → .../backend/
 
 # Load .env from the backend root
-load_dotenv(BACKEND_DIR / ".env", override=True)
+load_dotenv(BACKEND_DIR / ".env", override=False)
 
 
 def _resolve_db_url(url: str) -> str:
