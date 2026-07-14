@@ -40,10 +40,10 @@ class Settings:
         os.getenv("DATABASE_URL", "sqlite:///./nota.db")
     )
 
-    # CORS
+    # CORS — always include localhost for local dev testing even in production
     FRONTEND_ORIGINS: str = os.getenv(
         "FRONTEND_ORIGINS",
-        "http://localhost:5173,http://localhost:8080,https://study-smart-nota.vercel.app",
+        "http://localhost:5173,http://localhost:8080,http://localhost:3000,https://study-smart-nota.vercel.app",
     )
     CORS_ALLOW_ALL: bool = os.getenv("CORS_ALLOW_ALL", "false").lower() == "true"
 
@@ -74,6 +74,15 @@ class Settings:
     PAYSTACK_PUBLIC_KEY: str  = os.getenv("PAYSTACK_PUBLIC_KEY", "")
     PAYSTACK_WEBHOOK_SECRET: str = os.getenv("PAYSTACK_WEBHOOK_SECRET", "")
     FRONTEND_URL: str         = os.getenv("FRONTEND_URL", "http://localhost:8080")
+
+    # Email (Brevo / Sendinblue)
+    # Accepts both naming conventions:
+    #   BREVO_API_KEY  (what Railway CLI sets)
+    #   EMAIL_FROM     / BREVO_FROM_EMAIL  (either works)
+    #   EMAIL_FROM_NAME / BREVO_FROM_NAME  (either works)
+    BREVO_API_KEY: str   = os.getenv("BREVO_API_KEY", "")
+    EMAIL_FROM: str      = os.getenv("EMAIL_FROM", os.getenv("BREVO_FROM_EMAIL", ""))
+    EMAIL_FROM_NAME: str = os.getenv("EMAIL_FROM_NAME", os.getenv("BREVO_FROM_NAME", "NotaAI"))
 
     @property
     def cloudinary_configured(self) -> bool:

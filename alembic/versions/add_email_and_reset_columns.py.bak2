@@ -1,0 +1,68 @@
+"""add email verification and password reset columns to users
+
+Revision ID: add_email_reset_001
+Revises: merge_sm2_into_main
+Create Date: 2025-07-13
+
+Adds:
+  users.reset_token_hash        VARCHAR(64) nullable, indexed
+  users.reset_token_expiry      TIMESTAMP WITH TIME ZONE nullable
+  users.email_verified          BOOLEAN NOT NULL DEFAULT false
+  users.verification_token_hash VARCHAR(64) nullable, indexed
+"""
+from __future__ import annotations
+
+from alembic import op
+import sqlalchemy as sa
+
+# revision identifiers
+revision       = "add_email_reset_001"
+down_revision  = None   # set to your current head if running incrementally
+branch_labels  = None
+depends_on     = None
+
+
+def upgrade() -> None:
+    # Use batch mode so SQLite (dev) and PostgreSQL (prod) both work
+    with op.batch_alter_table("users") as batch_op:
+        batch_op.add_column(
+            sa.Column("reset_token_hash", sa.String(64), nullable=True)
+        )
+        batch_op.add_column(
+            sa.Column(
+                "reset_token_expiry",
+                sa.DateTime(timezone=True),
+                nullable=True,
+            )
+        )
+        batch_op.add_column(
+            sa.Column(
+                "email_verified",
+                sa.Boolean(),
+                nullable=False,
+                server_default=sa.false(),
+            )
+        )
+        batch_op.add_column(
+            sa.Column("verification_token_hash", sa.String(64), nullable=True)
+        )
+        batch_op.create_index(
+            "ix_users_reset_token_hash",
+            ["reset_token_hash"],
+            unique=False,
+        )
+        batch_op.create_index(
+            "ix_users_verification_token_hash",
+            ["verification_token_hash"],
+            unique=False,
+        )
+
+
+def downgrade() -> None:
+    with op.batch_alter_table("users") as batch_op:
+        batch_op.drop_index("ix_users_verification_token_hash")
+        batch_op.drop_index("ix_users_reset_token_hash")
+        batch_op.drop_column("verification_token_hash")
+        batch_op.drop_column("email_verified")
+        batch_op.drop_column("reset_token_expiry")
+        batch_op.drop_column("reset_token_hash")

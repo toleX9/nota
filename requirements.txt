@@ -46,5 +46,8 @@ pytesseract>=0.3.10,<1.0
 google-generativeai>=0.8,<1.0
 google-genai>=0.8,<2.0
 
+# ── Email (Brevo / Sendinblue) ────────────────────────────────────────────────
+sib-api-v3-sdk>=7.6.0,<8.0
+
 # ── Vector search ─────────────────────────────────────────────────────────────
 chromadb>=0.5,<1.0

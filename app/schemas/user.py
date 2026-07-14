@@ -71,3 +71,19 @@ class UserOut(BaseModel):
                 if field in values:
                     values[field] = _iso(values[field])
         return values
+
+
+# ── Password reset schemas ─────────────────────────────────────────────────────
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    token: str
+    new_password: str = Field(..., min_length=8, description="New password (min 8 chars)")
+
+
+class GenericMessage(BaseModel):
+    message: str

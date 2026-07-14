@@ -336,6 +336,92 @@ def index_status(
         return {"document_id": document_id, "indexed": False}
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# /conversations  — conversation history endpoints
+# ══════════════════════════════════════════════════════════════════════════════
+
+@router.get("/conversations")
+def get_conversations(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Return all Q&A sessions for the current user, newest first.
+    Each entry includes: id, document_id, document_title, document_file_type,
+    last_message (truncated), message_count, updated_at.
+    """
+    sessions = db.execute(
+        select(StudySession)
+        .where(StudySession.user_id == current_user.id)
+        .order_by(StudySession.updated_at.desc())
+    ).scalars().all()
+
+    result = []
+    for session in sessions:
+        last_msg = db.execute(
+            select(StudyMessage)
+            .where(StudyMessage.session_id == session.id)
+            .order_by(StudyMessage.created_at.desc())
+        ).scalars().first()
+
+        msg_count = db.execute(
+            select(StudyMessage)
+            .where(StudyMessage.session_id == session.id)
+        ).scalars().all()
+
+        doc = db.execute(
+            select(Document).where(Document.id == session.document_id)
+        ).scalar_one_or_none()
+
+        if doc:
+            content = last_msg.content if last_msg else ""
+            result.append({
+                "id":                   str(session.id),
+                "document_id":          str(session.document_id),
+                "document_title":       doc.title or getattr(doc, "filename", ""),
+                "document_file_type":   getattr(doc, "file_type", "") or "",
+                "last_message":         (content[:80] + "…") if len(content) > 80 else content,
+                "message_count":        len(msg_count),
+                "updated_at":           session.updated_at.isoformat() if session.updated_at else session.created_at.isoformat(),
+            })
+
+    return result
+
+
+@router.get("/conversations/{conversation_id}/messages")
+def get_conversation_messages(
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return the full message history for a conversation (session)."""
+    session = db.execute(
+        select(StudySession).where(
+            StudySession.id == conversation_id,
+            StudySession.user_id == current_user.id,
+        )
+    ).scalar_one_or_none()
+
+    if not session:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    messages = db.execute(
+        select(StudyMessage)
+        .where(StudyMessage.session_id == conversation_id)
+        .order_by(StudyMessage.created_at.asc())
+    ).scalars().all()
+
+    return [
+        {
+            "id":         str(m.id),
+            "role":       m.role,
+            "content":    m.content,
+            "created_at": m.created_at.isoformat(),
+        }
+        for m in messages
+    ]
+
+
 @router.get("/text-status/{document_id}")
 def text_status(
     document_id: str,

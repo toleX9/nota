@@ -42,6 +42,15 @@ class User(Base):
     avatar_public_id: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     avatar_url:       Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
 
+    # ── Password reset ────────────────────────────────────────────────────────
+    # Never store raw token — only SHA-256 hash. Single use, expires 30 min.
+    reset_token_hash:   Mapped[Optional[str]] = mapped_column(String(64),  nullable=True, index=True)
+    reset_token_expiry: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # ── Email verification (infrastructure, not enforced yet) ─────────────────
+    email_verified:           Mapped[bool]           = mapped_column(default=False)
+    verification_token_hash:  Mapped[Optional[str]]  = mapped_column(String(64), nullable=True, index=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     # Relationships

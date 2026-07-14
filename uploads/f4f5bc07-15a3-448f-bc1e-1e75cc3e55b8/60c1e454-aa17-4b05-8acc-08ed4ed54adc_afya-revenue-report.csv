@@ -1,0 +1,6 @@
+Invoice Number,Institution,Amount (GHS),Status,Payment Method,Paid At
+INV-23-1780627985,Regional Hospital,6000.0,Paid,Waived (trial/partner),2026-06-05 02:53:05
+INV-22-1780626714,Testing,6000.0,Paid,Bank Transfer,2026-06-05 02:31:54
+INV-21-1780596652,Teaching Hospital,6000.0,Paid,Mobile Money,2026-06-04 18:10:52
+INV-5-1780576865,Volta Regional Institute,6000.0,Paid,Bank Transfer,2026-06-04 12:41:05
+INV-4-1780575954, nan,6000.0,Paid,Bank Transfer,2026-06-04 12:25:54

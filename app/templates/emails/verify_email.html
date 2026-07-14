@@ -1,0 +1,23 @@
+<h2 class="email-greeting">Verify your email address</h2>
+
+<p class="email-text">
+  Hi {{name}}, thanks for signing up for NotaAI. Please verify your email address
+  to keep your account secure.
+</p>
+
+<div class="email-btn-wrap">
+  <a href="{{verification_url}}" class="email-btn">Verify Email Address</a>
+</div>
+
+<div class="info-box">
+  <p>This link expires in <strong>24 hours</strong>. If you didn't create a NotaAI account, you can safely ignore this email.</p>
+</div>
+
+<hr class="email-divider" />
+
+<p class="email-text-sm">
+  If the button above doesn't work, copy and paste this link into your browser:
+</p>
+<p class="email-text-sm" style="word-break:break-all; color:#D97706;">
+  {{verification_url}}
+</p>
