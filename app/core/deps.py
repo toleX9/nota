@@ -34,6 +34,13 @@ def get_current_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
 
+    # Item 7 — tag Sentry scope with user id + plan only (NO email, NO name)
+    try:
+        import sentry_sdk
+        sentry_sdk.set_user({"id": str(user.id), "plan": getattr(user, "plan", "free")})
+    except Exception:
+        pass
+
     return user
 
 

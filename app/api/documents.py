@@ -11,7 +11,7 @@ import os
 from typing import Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -211,12 +211,12 @@ def get_document(
 # Delete
 # ─────────────────────────────────────────────────────────────────────────────
 
-@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_document(
     document_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> None:
+) -> Response:
     doc = db.execute(select(Document).where(Document.id == document_id)).scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -274,6 +274,7 @@ def delete_document(
     )
 
     logger.info("[delete] doc %s deleted for user %s", document_id, user.id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

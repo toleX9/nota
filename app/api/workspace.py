@@ -25,7 +25,7 @@ import json
 import logging
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -219,17 +219,18 @@ def generate_summary_endpoint(
     return _summary_out(s)
 
 
-@router.delete("/{doc_id}/summary", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{doc_id}/summary", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_summary(
     doc_id: str,
     db:     Session = Depends(get_db),
     user:   User    = Depends(get_current_user),
-):
+) -> Response:
     _get_doc(doc_id, user, db)
     s = db.execute(select(Summary).where(Summary.document_id == doc_id)).scalar_one_or_none()
     if s:
         db.delete(s)
         db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ── Quiz ───────────────────────────────────────────────────────────────────────
@@ -398,17 +399,18 @@ def generate_study_guide_endpoint(
     return _guide_out(g)
 
 
-@router.delete("/{doc_id}/study-guide", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{doc_id}/study-guide", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_study_guide(
     doc_id: str,
     db:     Session = Depends(get_db),
     user:   User    = Depends(get_current_user),
-):
+) -> Response:
     _get_doc(doc_id, user, db)
     g = db.execute(select(StudyGuide).where(StudyGuide.document_id == doc_id)).scalar_one_or_none()
     if g:
         db.delete(g)
         db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ── Flashcard set for document ─────────────────────────────────────────────────

@@ -7,6 +7,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.core.database import engine
+# Item 2: init Sentry before anything else
+from app.core.sentry import init_sentry
+init_sentry()
 
 # Ensure models are imported so Alembic/SQLAlchemy metadata is fully populated
 from app.models import user as _models_user        # noqa: F401

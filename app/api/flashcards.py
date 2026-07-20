@@ -27,7 +27,7 @@ import os
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
@@ -139,12 +139,12 @@ def get_set_cards(
     return [FlashcardOut.model_validate(c) for c in cards]
 
 
-@sets_router.delete("/{set_id}", status_code=status.HTTP_204_NO_CONTENT)
+@sets_router.delete("/{set_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_set(
     set_id: str,
     db:     Session = Depends(get_db),
     user:   User    = Depends(get_current_user),
-):
+) -> Response:
     """Delete a set and cascade to all its cards."""
     s = db.execute(select(FlashcardSet).where(FlashcardSet.id == set_id)).scalar_one_or_none()
     if not s:
@@ -153,6 +153,7 @@ def delete_set(
         raise HTTPException(status_code=403, detail="Forbidden")
     db.delete(s)
     db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -298,12 +299,12 @@ def update_flashcard(
     return FlashcardOut.model_validate(card)
 
 
-@cards_router.delete("/{flashcard_id}", status_code=status.HTTP_204_NO_CONTENT)
+@cards_router.delete("/{flashcard_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_flashcard(
     flashcard_id: str,
     db:   Session = Depends(get_db),
     user: User    = Depends(get_current_user),
-):
+) -> Response:
     card = db.execute(select(Flashcard).where(Flashcard.id == flashcard_id)).scalar_one_or_none()
     if not card:
         raise HTTPException(status_code=404, detail="Flashcard not found")
@@ -324,6 +325,7 @@ def delete_flashcard(
             s.card_count = remaining
 
     db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @cards_router.post("/{flashcard_id}/review", response_model=FlashcardOut)

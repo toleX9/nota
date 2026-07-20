@@ -1,309 +1,274 @@
 """
 app/services/email_service.py
 
-Centralised transactional email service backed by Brevo (Sendinblue).
+Centralised transactional email service backed by Brevo REST API.
+
+Uses direct HTTP (requests library) instead of sib-api-v3-sdk to avoid
+timeout and SSL issues on Railway. The SDK wraps the same REST endpoints.
 
 Usage
 -----
-    from app.services.email_service import email_service
-
-    email_service.send_welcome(user_email, user_name)
-    email_service.send_password_reset(user_email, user_name, reset_token)
-    email_service.send_verification(user_email, user_name, verification_token)
-
-    # Generic send — for future notifications
-    email_service.send(
-        to_email   = "user@example.com",
-        subject    = "Your flashcards are ready",
-        html_body  = "<p>...</p>",
-        text_body  = "...",
+    from app.services.email_service import (
+        send_verification_email,
+        send_reset_email,
+        send_welcome_email,
+        send_password_changed_email,
+        generate_secure_token,
+        hash_token,
     )
 
-Design principles
------------------
-* Never raises — email failures are logged but never crash the caller.
-* All config read from env via Settings; fails gracefully if misconfigured.
-* HTML templates live in app/templates/emails/ (base + per-email files).
-* No hardcoded values — everything flows from Settings or call args.
+Rules
+-----
+* All sends are non-fatal — log errors, never raise to callers.
+* Config read from env via Settings (accepts BREVO_FROM_EMAIL alias).
+* No hardcoded values anywhere.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import secrets
-import hashlib
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from string import Template
 from typing import Optional
+
+import requests as _requests
 
 logger = logging.getLogger(__name__)
 
-# ── Template directory ────────────────────────────────────────────────────────
-_TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates" / "emails"
+# ── Config (read fresh on each call so Railway env vars are always current) ───
 
-
-# ── Template renderer ─────────────────────────────────────────────────────────
-
-def _render_template(template_name: str, **variables: str) -> str:
-    """
-    Load an HTML partial from templates/emails/<name>.html,
-    inject it into _base.html, and substitute all {{key}} placeholders.
-
-    Returns the final HTML string.
-    """
-    base_path = _TEMPLATES_DIR / "_base.html"
-    body_path = _TEMPLATES_DIR / template_name
-
-    if not base_path.exists():
-        raise FileNotFoundError(f"Email base template not found: {base_path}")
-    if not body_path.exists():
-        raise FileNotFoundError(f"Email template not found: {body_path}")
-
-    base_html = base_path.read_text(encoding="utf-8")
-    body_html = body_path.read_text(encoding="utf-8")
-
-    # Substitute body-specific variables first
-    for key, value in variables.items():
-        body_html = body_html.replace("{{" + key + "}}", str(value))
-
-    # Embed rendered body into base
-    html = base_html.replace("{{body_content}}", body_html)
-
-    # Substitute base-level variables
-    for key, value in variables.items():
-        html = html.replace("{{" + key + "}}", str(value))
-
-    # Fill remaining base placeholders with defaults
-    html = html.replace("{{year}}", str(datetime.now().year))
-    html = html.replace("{{frontend_url}}", variables.get("frontend_url", "#"))
-    html = html.replace(
-        "{{unsubscribe_note}}",
-        "You received this email because you signed up for NotaAI.",
+def _cfg():
+    """Return Brevo config tuple: (api_key, from_email, from_name, frontend_url)."""
+    from app.core.config import get_settings
+    s = get_settings()
+    return (
+        s.BREVO_API_KEY,
+        s.EMAIL_FROM,        # accepts BREVO_FROM_EMAIL alias via config.py
+        s.EMAIL_FROM_NAME,   # accepts BREVO_FROM_NAME alias
+        s.FRONTEND_URL,
     )
 
-    return html
 
+# ── Core send function ─────────────────────────────────────────────────────────
 
-def _strip_html(html: str) -> str:
-    """Very simple HTML → plain text fallback (strips all tags)."""
-    text = re.sub(r"<[^>]+>", "", html)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-# ── Brevo sender ──────────────────────────────────────────────────────────────
-
-class EmailService:
+def _send_email(
+    to_email: str,
+    to_name: str,
+    subject: str,
+    html: str,
+    text: Optional[str] = None,
+) -> bool:
     """
-    Thin wrapper around the Brevo (sib-api-v3-sdk) transactional email API.
+    Send a transactional email via Brevo REST API.
 
-    The service is intentionally lazy — it only initialises the Brevo client
-    the first time send() is called, so misconfiguration doesn't crash startup.
+    Returns True on success, False on any failure. Never raises.
     """
+    api_key, from_email, from_name, _ = _cfg()
 
-    def __init__(self) -> None:
-        self._configured: bool | None = None  # None = not checked yet
-        self._api_instance = None
+    if not api_key:
+        logger.error("[email] BREVO_API_KEY not set — email not sent to %s", to_email)
+        return False
 
-    # ── Internal helpers ──────────────────────────────────────────────────────
+    if not from_email:
+        logger.error("[email] EMAIL_FROM / BREVO_FROM_EMAIL not set — email not sent")
+        return False
 
-    def _init_client(self) -> bool:
-        """
-        Lazily initialise the Brevo API client.
-        Returns True if ready, False otherwise.
-        """
-        if self._configured is True:
+    if not to_email or "@" not in to_email:
+        logger.warning("[email] Invalid recipient: %r", to_email)
+        return False
+
+    # Auto plain-text fallback
+    if text is None:
+        text = re.sub(r"<[^>]+>", "", html).strip()
+
+    payload = {
+        "sender":      {"name": from_name, "email": from_email},
+        "to":          [{"email": to_email, "name": to_name or to_email.split("@")[0]}],
+        "subject":     subject,
+        "htmlContent": html,
+        "textContent": text,
+    }
+
+    try:
+        r = _requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={
+                "api-key":      api_key,
+                "Content-Type": "application/json",
+                "Accept":       "application/json",
+            },
+            json=payload,
+            timeout=15,
+        )
+        if r.status_code in (200, 201):
+            logger.info("[email] Sent %r to %s (msgId=%s)",
+                        subject, to_email, r.json().get("messageId", "?"))
             return True
-        if self._configured is False:
+        else:
+            logger.error("[email] Brevo rejected %r to %s: %s — %s",
+                         subject, to_email, r.status_code, r.text[:300])
             return False
+    except Exception as exc:
+        logger.error("[email] Send exception for %s: %s: %s",
+                     to_email, type(exc).__name__, str(exc)[:200])
+        return False
 
-        try:
-            from app.core.config import get_settings
-            settings = get_settings()
 
-            if not settings.BREVO_API_KEY:
-                logger.warning("[email] BREVO_API_KEY not set — email delivery disabled")
-                self._configured = False
-                return False
+# ── Email templates ────────────────────────────────────────────────────────────
 
-            if not settings.EMAIL_FROM:
-                logger.warning("[email] EMAIL_FROM not set — email delivery disabled")
-                self._configured = False
-                return False
+def _base(body: str, frontend_url: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" /><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>
+  body{{margin:0;padding:0;background:#FAF9F7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}
+  .wrap{{max-width:560px;margin:40px auto;background:#fff;border-radius:14px;border:1px solid #E6E1D8;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,.07)}}
+  .hdr{{background:#fff;border-bottom:1px solid #F0EDE8;padding:24px 36px;text-align:center}}
+  .logo{{font-size:20px;font-weight:800;color:#1F1F1F;text-decoration:none;letter-spacing:-.03em}}
+  .logo span{{color:#D97706}}
+  .body{{padding:36px}}
+  .h2{{font-size:21px;font-weight:700;color:#1F1F1F;margin:0 0 14px;letter-spacing:-.02em}}
+  p{{font-size:15px;line-height:1.7;color:#4A4A4A;margin:0 0 14px}}
+  .btn{{display:inline-block;background:#D97706;color:#fff!important;padding:13px 30px;border-radius:9px;text-decoration:none;font-weight:600;font-size:15px;margin:18px 0}}
+  .note{{font-size:13px;color:#9E9E9E;line-height:1.6}}
+  ul{{padding-left:18px;margin:0 0 14px}}
+  li{{font-size:14px;line-height:2;color:#4A4A4A}}
+  .ftr{{background:#F5F3EF;border-top:1px solid #E6E1D8;padding:20px 36px;text-align:center}}
+  .ftr p{{font-size:12px;color:#9E9E9E;margin:0 0 3px}}
+  .ftr a{{color:#D97706;text-decoration:none}}
+  @media(max-width:600px){{.body{{padding:22px 18px!important}}.hdr{{padding:18px!important}}}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><a href="{frontend_url}" class="logo">Nota<span>AI</span></a></div>
+  <div class="body">{body}</div>
+  <div class="ftr">
+    <p><strong>NotaAI</strong> — Your AI Study Assistant</p>
+    <p>Questions? <a href="mailto:support@notaai.com">support@notaai.com</a></p>
+    <p style="margin-top:6px;">You received this email because you signed up for NotaAI.</p>
+    <p>&copy; {datetime.now().year} NotaAI. All rights reserved.</p>
+  </div>
+</div>
+</body></html>"""
 
-            import sib_api_v3_sdk  # type: ignore
-            configuration = sib_api_v3_sdk.Configuration()
-            configuration.api_key["api-key"] = settings.BREVO_API_KEY
-            api_client = sib_api_v3_sdk.ApiClient(configuration)
-            self._api_instance = sib_api_v3_sdk.TransactionalEmailsApi(api_client)
-            self._configured = True
-            logger.info("[email] Brevo client initialised (from=%s)", settings.EMAIL_FROM)
-            return True
 
-        except ImportError:
-            logger.error(
-                "[email] sib-api-v3-sdk not installed. "
-                "Run: pip install sib-api-v3-sdk"
-            )
-            self._configured = False
-            return False
-        except Exception as exc:
-            logger.error("[email] Failed to initialise Brevo client: %s", exc)
-            self._configured = False
-            return False
+def send_welcome_email(to_email: str, name: str) -> bool:
+    """Send welcome email after account creation."""
+    _, _, _, frontend_url = _cfg()
+    display = name or to_email.split("@")[0]
+    body = f"""
+<h2 class="h2">Welcome to NotaAI, {display}! 🎉</h2>
+<p>You've just unlocked a smarter way to study. Upload any document and AI will instantly generate:</p>
+<ul>
+  <li>📝 <strong>Summary</strong> — key points in seconds</li>
+  <li>🃏 <strong>Flashcards</strong> — auto-generated from your notes</li>
+  <li>❓ <strong>Quiz</strong> — multiple-choice questions on demand</li>
+  <li>📖 <strong>Study Guide</strong> — structured revision material</li>
+  <li>💬 <strong>Ask AI</strong> — chat with your documents like a tutor</li>
+</ul>
+<p>Ready? Upload your first document and let AI do the hard work.</p>
+<div style="text-align:center">
+  <a href="{frontend_url}/upload" class="btn">Upload Your First Document</a>
+</div>
+<p class="note">Your free plan includes 2 documents with full Flashcard access. Upgrade to Pro for unlimited everything.</p>
+"""
+    return _send_email(to_email, display, "Welcome to NotaAI 🎉", _base(body, frontend_url))
 
-    def _get_settings(self):
-        from app.core.config import get_settings
-        return get_settings()
 
-    # ── Public API ────────────────────────────────────────────────────────────
+def send_verification_email(to_email: str, name: str, verify_url: str) -> bool:
+    """Send email address verification link."""
+    _, _, _, frontend_url = _cfg()
+    display = name or to_email.split("@")[0]
+    body = f"""
+<h2 class="h2">Verify your email address</h2>
+<p>Hi {display}, thanks for signing up for NotaAI. Click the button below to verify your email.</p>
+<div style="text-align:center">
+  <a href="{verify_url}" class="btn">Verify Email Address</a>
+</div>
+<div style="background:#FEF3C7;border:1px solid #FDE68A;border-radius:9px;padding:13px 16px;margin:18px 0">
+  <p style="color:#92400E;margin:0;font-size:13.5px">
+    This link expires in <strong>24 hours</strong>. If you didn't create a NotaAI account, ignore this email.
+  </p>
+</div>
+<p class="note">If the button doesn't work, copy and paste this link:<br/>
+<span style="color:#D97706;word-break:break-all">{verify_url}</span></p>
+"""
+    return _send_email(to_email, display, "Verify your NotaAI email address", _base(body, frontend_url))
 
-    def send(
-        self,
-        to_email: str,
-        subject: str,
-        html_body: str,
-        text_body: Optional[str] = None,
-        to_name: Optional[str] = None,
-    ) -> bool:
-        """
-        Send a transactional email via Brevo.
 
-        Parameters
-        ----------
-        to_email  : recipient email address
-        subject   : email subject line
-        html_body : full HTML content
-        text_body : plain-text fallback (auto-generated if None)
-        to_name   : optional display name for the recipient
+def send_reset_email(to_email: str, reset_url: str, expires_at: Optional[str] = None) -> bool:
+    """Send password reset email."""
+    _, _, _, frontend_url = _cfg()
+    exp_note = f"This link expires at <strong>{expires_at} UTC</strong>." if expires_at else "This link expires in 30 minutes."
+    body = f"""
+<h2 class="h2">Reset your password</h2>
+<p>We received a request to reset the password for your NotaAI account. Click below to choose a new password.</p>
+<div style="text-align:center">
+  <a href="{reset_url}" class="btn">Reset Password</a>
+</div>
+<div style="background:#FEF3C7;border:1px solid #FDE68A;border-radius:9px;padding:13px 16px;margin:18px 0">
+  <p style="color:#92400E;margin:0;font-size:13.5px">
+    {exp_note} This link can only be used once.<br/>
+    If you didn't request this, you can safely ignore this email.
+  </p>
+</div>
+<p class="note">If the button doesn't work, copy and paste this link:<br/>
+<span style="color:#D97706;word-break:break-all">{reset_url}</span></p>
+"""
+    return _send_email(to_email, "", "Reset your NotaAI password", _base(body, frontend_url))
 
-        Returns True on success, False on any failure.
-        Never raises.
-        """
-        if not self._init_client():
-            logger.warning(
-                "[email] Skipping delivery (not configured) to=%s subject=%r",
-                to_email, subject,
-            )
-            return False
 
-        if not to_email or "@" not in to_email:
-            logger.warning("[email] Invalid recipient address: %r", to_email)
-            return False
+def send_password_changed_email(to_email: str, name: str) -> bool:
+    """Security alert — sent after a successful password reset."""
+    _, _, _, frontend_url = _cfg()
+    display = name or to_email.split("@")[0]
+    body = f"""
+<h2 class="h2">Your password was changed</h2>
+<p>Hi {display}, your NotaAI password was successfully updated.</p>
+<p>If you made this change, no action is needed.</p>
+<p class="note">If you did <strong>not</strong> make this change, please contact us immediately at
+<a href="mailto:support@notaai.com" style="color:#D97706">support@notaai.com</a>.</p>
+"""
+    return _send_email(to_email, display, "Your NotaAI password was changed", _base(body, frontend_url))
 
-        if text_body is None:
-            text_body = _strip_html(html_body)
 
-        settings = self._get_settings()
+# ── Token helpers ──────────────────────────────────────────────────────────────
 
-        try:
-            import sib_api_v3_sdk  # type: ignore
+def generate_secure_token(nbytes: int = 32) -> str:
+    """Generate a URL-safe random token. Returns RAW token — hash before storing."""
+    return secrets.token_urlsafe(nbytes)
 
-            recipient = sib_api_v3_sdk.SendSmtpEmailTo(
-                email=to_email,
-                name=to_name or to_email.split("@")[0],
-            )
-            sender = sib_api_v3_sdk.SendSmtpEmailSender(
-                email=settings.EMAIL_FROM,
-                name=settings.EMAIL_FROM_NAME,
-            )
-            email_obj = sib_api_v3_sdk.SendSmtpEmail(
-                sender=sender,
-                to=[recipient],
-                subject=subject,
-                html_content=html_body,
-                text_content=text_body,
-            )
 
-            self._api_instance.send_transac_email(email_obj)
-            logger.info(
-                "[email] Sent %r to %s",
-                subject, to_email,
-            )
-            return True
+def hash_token(raw_token: str) -> str:
+    """SHA-256 hash of a raw token for safe DB storage."""
+    return hashlib.sha256(raw_token.encode()).hexdigest()
 
-        except Exception as exc:
-            # Log the error type and message but never the API key or token content
-            logger.error(
-                "[email] Failed to send %r to %s: %s: %s",
-                subject, to_email, type(exc).__name__, str(exc)[:200],
-            )
-            return False
 
-    # ── Named senders ─────────────────────────────────────────────────────────
+def generate_verification_token() -> tuple[str, str]:
+    """Returns (raw_token, hashed_token). Store hash; send raw in link."""
+    raw    = generate_secure_token()
+    hashed = hash_token(raw)
+    return raw, hashed
+
+
+def password_reset_expiry(minutes: int = 30) -> datetime:
+    """Return a UTC datetime N minutes from now."""
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+
+# ── Legacy compat shim (old EmailService class calls) ─────────────────────────
+# auth.py previously imported email_service.send_welcome / send_password_reset
+# These thin wrappers keep that interface working without a class.
+
+class _EmailServiceCompat:
+    """Backward-compat shim — new code should call module functions directly."""
 
     def send_welcome(self, to_email: str, name: str) -> bool:
-        """
-        Send welcome email after successful signup.
-        Non-fatal — returns False without raising if delivery fails.
-        """
-        settings = self._get_settings()
-        display  = name or to_email.split("@")[0]
-
-        try:
-            html_body = _render_template(
-                "welcome.html",
-                name         = display,
-                cta_url      = f"{settings.FRONTEND_URL}/upload",
-                subject      = "Welcome to NotaAI",
-                frontend_url = settings.FRONTEND_URL,
-            )
-        except Exception as exc:
-            logger.error("[email] Template render failed (welcome): %s", exc)
-            # Fallback inline HTML
-            html_body = (
-                f"<p>Hi {display},</p>"
-                f"<p>Welcome to NotaAI! Visit <a href='{settings.FRONTEND_URL}/upload'>"
-                f"your dashboard</a> to upload your first document.</p>"
-            )
-
-        return self.send(
-            to_email  = to_email,
-            subject   = "Welcome to NotaAI 🎉",
-            html_body = html_body,
-            to_name   = display,
-        )
-
-    def send_verification_email(
-        self,
-        to_email: str,
-        name: str,
-        verification_token: str,
-    ) -> bool:
-        """
-        Send email verification link.
-        Token is raw (unhashed) — the link must be verified server-side.
-        """
-        settings = self._get_settings()
-        display  = name or to_email.split("@")[0]
-        verify_url = (
-            f"{settings.FRONTEND_URL}/verify-email?token={verification_token}"
-            f"&email={to_email}"
-        )
-
-        try:
-            html_body = _render_template(
-                "verify_email.html",
-                name             = display,
-                verification_url = verify_url,
-                subject          = "Verify your email",
-                frontend_url     = settings.FRONTEND_URL,
-            )
-        except Exception as exc:
-            logger.error("[email] Template render failed (verify_email): %s", exc)
-            html_body = (
-                f"<p>Hi {display}, please verify your email: "
-                f"<a href='{verify_url}'>{verify_url}</a></p>"
-            )
-
-        return self.send(
-            to_email  = to_email,
-            subject   = "Verify your NotaAI email address",
-            html_body = html_body,
-            to_name   = display,
-        )
+        return send_welcome_email(to_email, name)
 
     def send_password_reset(
         self,
@@ -312,75 +277,22 @@ class EmailService:
         reset_token: str,
         expires_at: datetime,
     ) -> bool:
-        """
-        Send password-reset email.
-        reset_token is the RAW token (not the stored hash).
-        """
-        settings   = self._get_settings()
-        display    = name or to_email.split("@")[0]
-        reset_url  = (
-            f"{settings.FRONTEND_URL}/reset-password"
-            f"?token={reset_token}&email={to_email}"
+        _, _, _, frontend_url = _cfg()
+        reset_url   = f"{frontend_url}/reset-password?token={reset_token}&email={to_email}"
+        expires_str = expires_at.strftime("%d %b %Y at %H:%M")
+        return send_reset_email(to_email, reset_url, expires_str)
+
+    def send_verification_email(
+        self,
+        to_email: str,
+        name: str,
+        verification_token: str,
+    ) -> bool:
+        _, _, _, frontend_url = _cfg()
+        verify_url = (
+            f"{frontend_url}/verify-email?token={verification_token}&email={to_email}"
         )
-        expires_str = expires_at.strftime("%d %b %Y at %H:%M UTC")
-
-        try:
-            html_body = _render_template(
-                "reset_password.html",
-                name         = display,
-                reset_url    = reset_url,
-                expires_at   = expires_str,
-                subject      = "Reset your password",
-                frontend_url = settings.FRONTEND_URL,
-            )
-        except Exception as exc:
-            logger.error("[email] Template render failed (reset_password): %s", exc)
-            html_body = (
-                f"<p>Hi {display}, reset your password: "
-                f"<a href='{reset_url}'>{reset_url}</a></p>"
-            )
-
-        return self.send(
-            to_email  = to_email,
-            subject   = "Reset your NotaAI password",
-            html_body = html_body,
-            to_name   = display,
-        )
+        return send_verification_email(to_email, name, verify_url)
 
 
-# ── Singleton ─────────────────────────────────────────────────────────────────
-
-email_service = EmailService()
-
-
-# ── Token helpers ──────────────────────────────────────────────────────────────
-
-def generate_secure_token(nbytes: int = 32) -> str:
-    """
-    Generate a URL-safe random token.
-    Returns the RAW token — hash it before persisting.
-    """
-    return secrets.token_urlsafe(nbytes)
-
-
-def hash_token(raw_token: str) -> str:
-    """
-    One-way hash of a raw token for safe DB storage.
-    Uses SHA-256; tokens are already high-entropy so no salt is needed.
-    """
-    return hashlib.sha256(raw_token.encode()).hexdigest()
-
-
-def generate_verification_token() -> tuple[str, str]:
-    """
-    Returns (raw_token, hashed_token).
-    Store hashed_token in DB; send raw_token in the email link.
-    """
-    raw    = generate_secure_token()
-    hashed = hash_token(raw)
-    return raw, hashed
-
-
-def password_reset_expiry(minutes: int = 30) -> datetime:
-    """Return a UTC datetime 30 minutes from now."""
-    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+email_service = _EmailServiceCompat()

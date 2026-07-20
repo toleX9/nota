@@ -84,6 +84,10 @@ class Settings:
     EMAIL_FROM: str      = os.getenv("EMAIL_FROM", os.getenv("BREVO_FROM_EMAIL", ""))
     EMAIL_FROM_NAME: str = os.getenv("EMAIL_FROM_NAME", os.getenv("BREVO_FROM_NAME", "NotaAI"))
 
+    # Google OAuth
+    GOOGLE_CLIENT_ID:     str = os.getenv("GOOGLE_CLIENT_ID", "")
+    GOOGLE_CLIENT_SECRET: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
+
     @property
     def cloudinary_configured(self) -> bool:
         return bool(self.CLOUDINARY_CLOUD_NAME and self.CLOUDINARY_API_KEY and self.CLOUDINARY_API_SECRET)
