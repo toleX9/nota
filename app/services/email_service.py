@@ -202,7 +202,16 @@ def send_verification_email(to_email: str, name: str, verify_url: str) -> bool:
 
 def send_reset_email(to_email: str, reset_url: str, expires_at: Optional[str] = None) -> bool:
     """Send password reset email."""
-    _, _, _, frontend_url = _cfg()
+    api_key, from_email, _, frontend_url = _cfg()
+
+    # Loud warning so Railway logs make it obvious when config is missing
+    if not api_key:
+        logger.error("[email/reset] BREVO_API_KEY not set — reset email NOT sent to %s", to_email)
+        return False
+    if not from_email:
+        logger.error("[email/reset] EMAIL_FROM not set — reset email NOT sent to %s", to_email)
+        return False
+
     exp_note = f"This link expires at <strong>{expires_at} UTC</strong>." if expires_at else "This link expires in 30 minutes."
     body = f"""
 <h2 class="h2">Reset your password</h2>

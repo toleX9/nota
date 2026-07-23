@@ -46,7 +46,7 @@ class Payment(Base):
     reference:   Mapped[str]           = mapped_column(String(255), unique=True, nullable=False, index=True)
     paystack_id: Mapped[str | None]    = mapped_column(String(255), nullable=True)
 
-    # Amount — always stored in pesewas (5000 = GHS 50)
+    # Amount — always stored in pesewas (1500 = GHS 15)
     amount:   Mapped[int] = mapped_column(Integer, nullable=False)
     currency: Mapped[str] = mapped_column(String(10), default="GHS")
 

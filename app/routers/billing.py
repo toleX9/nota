@@ -83,7 +83,7 @@ async def initialize_payment(
         raise HTTPException(status_code=400, detail="Invalid plan. Only 'pro' is supported.")
 
     settings = get_settings()
-    amount   = 5000  # GHS 50 in pesewas
+    amount   = 1500  # GHS 15 in pesewas
 
     try:
         response = http_requests.post(
@@ -192,7 +192,7 @@ async def verify_payment(
     tx = data["data"]
 
     # Verify amount
-    if tx.get("amount", 0) < 5000:
+    if tx.get("amount", 0) < 1500:
         raise HTTPException(status_code=400, detail="Payment amount mismatch")
 
     # Verify user matches metadata
