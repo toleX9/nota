@@ -130,7 +130,7 @@ if paystack_secret:
     except Exception as e:
         check("Paystack API reachable", False, str(e))
 
-    # Check plan amount is set correctly (GHS 50 = 5000 pesewas)
+    # Check plan amount is set correctly (GHS 15 = 1500 pesewas)
     try:
         r = requests.get(
             "https://api.paystack.co/plan",
